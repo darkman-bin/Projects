@@ -247,12 +247,10 @@ def api_run():
     data = request.get_json(force=True)
     path = safe_path(data.get("path", ""))
     
-    # تفريغ الطابور القديم
     while not output_queue.empty():
         try: output_queue.get_nowait()
         except queue.Empty: break
 
-    # تحديد أداة التشغيل بناءً على الامتداد
     if path.endswith(".py"):
         cmd = ["python3", path]
     elif path.endswith(".js"):
@@ -301,7 +299,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<!-- السماح بالتكبير والتصغير وتعديل العرض ليتناسب مع كافة الهواتف -->
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 <title>VS Code File Manager</title>
 <!-- CodeMirror CSS -->
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/codemirror.min.css">
@@ -314,7 +313,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --danger:#ff5b6b; --warn:#ffb84d;
   }
   *{box-sizing:border-box;}
-  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;}
+  html, body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;width:100%;height:100%;}
   
   header{position:sticky;top:0;z-index:10;background:var(--panel);border-bottom:1px solid var(--border);
     padding:10px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
@@ -346,28 +345,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
     width:56px;height:56px;font-size:28px;display:flex;align-items:center;justify-content:center;
     box-shadow:0 4px 14px rgba(0,0,0,.4);border:none;z-index:20;cursor:pointer;}
     
-  .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center;z-index:50;}
+  /* نافذة المحرر وتصحيح التجاوب مع الهواتف */
+  .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center;z-index:50;padding:10px;}
   .modal-bg.show{display:flex;}
-  .modal{background:var(--panel);border-radius:14px 14px 0 0;width:100%;max-width:800px;max-height:95vh;
-    display:flex;flex-direction:column;overflow:hidden;}
-  .modal.center{border-radius:14px;margin:auto;max-height:70vh;align-items:stretch;}
   
-  .modal-head{padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;}
-  .modal-head b{flex:1;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left;}
-  .modal-body{display:flex;flex-direction:column;overflow:hidden;flex:1;}
+  .modal{background:var(--panel);border-radius:12px;width:100%;max-width:900px;height:92dvh;
+    display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--border);}
+  .modal.center{height:auto;max-height:80dvh;}
   
+  /* رأس النافذة الأزرار أصبحت ثابته وواضحة دائماً */
+  .modal-head{padding:10px 12px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:6px;flex-shrink:0;}
+  .modal-head b{flex:1;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left;}
+  
+  .modal-body{display:flex;flex-direction:column;overflow:hidden;flex:1;min-height:0;position:relative;}
   .modal input[type=text]{width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);
     background:var(--panel2);color:var(--text);font-size:15px;margin-top:8px;}
     
-  /* محرر CodeMirror */
-  .CodeMirror { flex: 1; height: 100% !important; font-size: 14px; direction:ltr; text-align:left;}
+  /* ضبط التمرير في CodeMirror خصيصاً للجوالات */
+  #codeEditorContainer { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .CodeMirror { flex: 1; height: 100% !important; font-size: 13px; direction:ltr; text-align:left; font-family: ui-monospace, Menlo, Consolas, monospace;}
+  .CodeMirror-scroll { -webkit-overflow-scrolling: touch; }
   
   /* الطرفية (الكونسول) */
-  #terminalPanel { height: 150px; background: #000; border-top: 2px solid var(--border); display: none; flex-direction: column; }
-  #terminalHeader { padding: 5px 10px; background: #222; font-size: 12px; color: #aaa; display: flex; justify-content: space-between; }
-  #terminalOutput { flex: 1; overflow-y: auto; padding: 10px; color: #0f0; font-family: ui-monospace, Consolas, monospace; font-size: 13px; direction: ltr; white-space: pre-wrap; word-break: break-all; }
+  #terminalPanel { height: 160px; background: #000; border-top: 2px solid var(--border); display: none; flex-direction: column; flex-shrink: 0; }
+  #terminalHeader { padding: 6px 10px; background: #222; font-size: 12px; color: #aaa; display: flex; justify-content: space-between; }
+  #terminalOutput { flex: 1; overflow-y: auto; padding: 10px; color: #0f0; font-family: ui-monospace, Consolas, monospace; font-size: 12px; direction: ltr; white-space: pre-wrap; word-break: break-all; -webkit-overflow-scrolling: touch; }
   
-  .close-x{background:none;border:none;color:var(--muted);font-size:22px;cursor:pointer;}
+  .close-x{background:none;border:none;color:var(--muted);font-size:22px;cursor:pointer;padding:0 5px;}
   .menu-list{list-style:none;margin:0;padding:6px;}
   .menu-list li{padding:14px 10px;border-bottom:1px solid var(--border);font-size:15px;cursor:pointer;}
   .menu-list li:active{background:var(--panel2);}
@@ -417,7 +421,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <!-- محرر النصوص CodeMirror -->
 <div class="modal-bg" id="editorModal">
-  <div class="modal" style="height:95vh;">
+  <div class="modal">
     <div class="modal-head">
       <button class="close-x" id="editorClose">✕</button>
       <b id="editorTitle">تحرير</b>
@@ -426,8 +430,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button class="btn primary" id="editorSave">💾 حفظ</button>
     </div>
     <div class="modal-body">
-      <!-- الحاوية الخاصة بـ CodeMirror -->
-      <div id="codeEditorContainer" style="flex:1; display:flex; flex-direction:column;"></div>
+      <div id="codeEditorContainer"></div>
       
       <!-- الكونسول -->
       <div id="terminalPanel">
@@ -486,7 +489,7 @@ const listingEl = document.getElementById('listing');
 const pathBarEl = document.getElementById('pathBar');
 const emptyMsg = document.getElementById('emptyMsg');
 
-// تهيئة محرر CodeMirror
+// تهيئة محرر CodeMirror مع تفعيل lineWrapping لتناسب الجوالات
 function initEditor() {
   if (codeEditor) return;
   codeEditor = CodeMirror(document.getElementById('codeEditorContainer'), {
@@ -494,6 +497,7 @@ function initEditor() {
     mode: "javascript",
     theme: "monokai",
     lineNumbers: true,
+    lineWrapping: true, // التفاف الأسطر تلقائياً لعدم الخروج عن الشاشة
     matchBrackets: true,
     indentUnit: 4,
     smartIndent: true,
@@ -688,7 +692,6 @@ async function openFile(relPath){
     codeEditor.setValue(data.content);
     document.getElementById('codeEditorContainer').dataset.path = relPath;
     
-    // إظهار أزرار التشغيل إذا كان مدعوماً
     if(/\.(py|js|sh)$/.test(ext)) {
         document.getElementById('editorRun').style.display = 'flex';
     } else {
@@ -700,8 +703,11 @@ async function openFile(relPath){
     document.getElementById('terminalOutput').textContent = "";
     
     document.getElementById('editorModal').classList.add('show');
-    // إنعاش المحرر بعد ظهوره لضمان القياسات الصحيحة
-    setTimeout(()=>codeEditor.refresh(), 100);
+    
+    // إعادة ضبط الحجم للحاسوب والجوال تلقائياً
+    setTimeout(()=>{
+      codeEditor.refresh();
+    }, 150);
   }catch(e){}
 }
 
