@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 محرر وملفات مدير كامل - يعمل من Cloud Shell
-File Manager + Text Editor - single file Flask app.
+File Manager + Text Editor with Code Execution
 Run: python3 app.py
-Then open Cloud Shell "Web Preview" on port 8080.
+Then open browser on port 8080.
 """
 import os
 import io
@@ -12,19 +12,32 @@ import shutil
 import zipfile
 import tempfile
 import mimetypes
+import subprocess
+import threading
+import queue
 from flask import Flask, request, jsonify, send_file, Response, abort
 
 app = Flask(__name__)
 
-# الجذر: المجلد الذي تشغل منه السكربت (يمكنك cd قبل التشغيل لتحديد المجلد)
+# الجذر: المجلد الذي تشغل منه السكربت
 ROOT_DIR = os.path.abspath(os.getcwd())
-
 MAX_TEXT_SIZE = 3 * 1024 * 1024  # 3MB حد أقصى لفتح الملف كنص
 
-# --------- أدوات مساعدة ---------
+# --------- إدارة العمليات (Terminal) ---------
+current_process = None
+output_queue = queue.Queue()
 
+def enqueue_output(out, q):
+    try:
+        for line in iter(out.readline, b''):
+            q.put(line.decode('utf-8', errors='replace'))
+    except:
+        pass
+    finally:
+        out.close()
+
+# --------- أدوات مساعدة ---------
 def safe_path(rel_path):
-    """يحول مسار نسبي قادم من الواجهة إلى مسار مطلق آمن داخل ROOT_DIR فقط."""
     rel_path = (rel_path or "").strip()
     rel_path = rel_path.lstrip("/")
     full = os.path.abspath(os.path.join(ROOT_DIR, rel_path))
@@ -32,11 +45,9 @@ def safe_path(rel_path):
         abort(403, "مسار غير مسموح")
     return full
 
-
 def rel(full_path):
     r = os.path.relpath(full_path, ROOT_DIR)
     return "" if r == "." else r.replace(os.sep, "/")
-
 
 def human_size(n):
     for unit in ["B", "KB", "MB", "GB", "TB"]:
@@ -45,8 +56,7 @@ def human_size(n):
         n /= 1024
     return f"{n:.1f} PB"
 
-
-# --------- API ---------
+# --------- API لمدير الملفات ---------
 
 @app.route("/api/list")
 def api_list():
@@ -71,12 +81,7 @@ def api_list():
             })
         except OSError:
             continue
-    return jsonify({
-        "root": ROOT_DIR,
-        "path": rel(base),
-        "items": items,
-    })
-
+    return jsonify({"root": ROOT_DIR, "path": rel(base), "items": items})
 
 @app.route("/api/read")
 def api_read():
@@ -94,7 +99,6 @@ def api_read():
         return jsonify({"error": "هذا ملف غير نصي (binary)", "binary": True}), 400
     return jsonify({"path": rel(full), "content": content})
 
-
 @app.route("/api/write", methods=["POST"])
 def api_write():
     data = request.get_json(force=True)
@@ -105,7 +109,6 @@ def api_write():
         f.write(content)
     return jsonify({"ok": True})
 
-
 @app.route("/api/mkdir", methods=["POST"])
 def api_mkdir():
     data = request.get_json(force=True)
@@ -114,7 +117,6 @@ def api_mkdir():
         return jsonify({"error": "موجود مسبقًا"}), 400
     os.makedirs(full)
     return jsonify({"ok": True})
-
 
 @app.route("/api/newfile", methods=["POST"])
 def api_newfile():
@@ -125,7 +127,6 @@ def api_newfile():
     os.makedirs(os.path.dirname(full), exist_ok=True)
     open(full, "w", encoding="utf-8").close()
     return jsonify({"ok": True})
-
 
 @app.route("/api/delete", methods=["POST"])
 def api_delete():
@@ -145,7 +146,6 @@ def api_delete():
         return jsonify({"ok": False, "errors": errors}), 207
     return jsonify({"ok": True})
 
-
 @app.route("/api/rename", methods=["POST"])
 def api_rename():
     data = request.get_json(force=True)
@@ -159,32 +159,16 @@ def api_rename():
     os.rename(src, dst)
     return jsonify({"ok": True})
 
-
-@app.route("/api/move", methods=["POST"])
-def api_move():
-    data = request.get_json(force=True)
-    src = safe_path(data.get("path", ""))
-    dest_dir = safe_path(data.get("dest_dir", ""))
-    if not os.path.isdir(dest_dir):
-        return jsonify({"error": "المجلد الهدف غير صحيح"}), 400
-    dst = os.path.join(dest_dir, os.path.basename(src))
-    if os.path.exists(dst):
-        return jsonify({"error": "يوجد ملف/مجلد بنفس الاسم في الهدف"}), 400
-    shutil.move(src, dst)
-    return jsonify({"ok": True})
-
-
 @app.route("/api/upload", methods=["POST"])
 def api_upload():
     target_dir = safe_path(request.form.get("path", ""))
     os.makedirs(target_dir, exist_ok=True)
     files = request.files.getlist("files")
-    rel_paths = request.form.getlist("rel_paths")  # قد تكون فارغة
+    rel_paths = request.form.getlist("rel_paths")
     saved = 0
     for i, f in enumerate(files):
         relp = rel_paths[i] if i < len(rel_paths) and rel_paths[i] else f.filename
         relp = relp.replace("\\", "/").lstrip("/")
-        # منع الخروج من المجلد
         dest = os.path.abspath(os.path.join(target_dir, relp))
         if not (dest == target_dir or dest.startswith(target_dir + os.sep)):
             continue
@@ -192,7 +176,6 @@ def api_upload():
         f.save(dest)
         saved += 1
     return jsonify({"ok": True, "saved": saved})
-
 
 @app.route("/api/unzip", methods=["POST"])
 def api_unzip():
@@ -210,7 +193,6 @@ def api_unzip():
     with zipfile.ZipFile(zip_path) as z:
         z.extractall(dest_dir)
     return jsonify({"ok": True, "extracted_to": rel(dest_dir)})
-
 
 @app.route("/api/zip", methods=["POST"])
 def api_zip():
@@ -241,22 +223,72 @@ def api_zip():
                         zf.write(fp, arc)
     return jsonify({"ok": True, "zip": rel(out_path)})
 
-
 @app.route("/api/download")
 def api_download():
     rp = request.args.get("path", "")
     full = safe_path(rp)
     if os.path.isdir(full):
-        # نضغط المجلد مؤقتًا ونحمّله
         tmp = tempfile.mktemp(suffix=".zip")
         base_name = tmp[:-4]
         shutil.make_archive(base_name, "zip", full)
-        return send_file(tmp, as_attachment=True,
-                          download_name=os.path.basename(full) + ".zip")
+        return send_file(tmp, as_attachment=True, download_name=os.path.basename(full) + ".zip")
     if not os.path.isfile(full):
         abort(404)
     return send_file(full, as_attachment=True, download_name=os.path.basename(full))
 
+# --------- API لتشغيل الأكواد (Execution) ---------
+
+@app.route("/api/run", methods=["POST"])
+def api_run():
+    global current_process, output_queue
+    if current_process and current_process.poll() is None:
+        return jsonify({"error": "هناك عملية قيد التشغيل بالفعل"}), 400
+
+    data = request.get_json(force=True)
+    path = safe_path(data.get("path", ""))
+    
+    # تفريغ الطابور القديم
+    while not output_queue.empty():
+        try: output_queue.get_nowait()
+        except queue.Empty: break
+
+    # تحديد أداة التشغيل بناءً على الامتداد
+    if path.endswith(".py"):
+        cmd = ["python3", path]
+    elif path.endswith(".js"):
+        cmd = ["node", path]
+    elif path.endswith(".sh"):
+        cmd = ["bash", path]
+    else:
+        return jsonify({"error": "نوع الملف غير مدعوم للتشغيل"}), 400
+
+    try:
+        current_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1, universal_newlines=False)
+        threading.Thread(target=enqueue_output, args=(current_process.stdout, output_queue), daemon=True).start()
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/console")
+def api_console():
+    global current_process, output_queue
+    lines = []
+    while not output_queue.empty():
+        try:
+            lines.append(output_queue.get_nowait())
+        except queue.Empty:
+            break
+            
+    running = current_process is not None and current_process.poll() is None
+    return jsonify({"output": "".join(lines), "running": running})
+
+@app.route("/api/stop", methods=["POST"])
+def api_stop():
+    global current_process
+    if current_process and current_process.poll() is None:
+        current_process.terminate()
+        return jsonify({"ok": True})
+    return jsonify({"ok": False, "error": "لا توجد عملية للقيام بإيقافها"})
 
 @app.route("/")
 def index():
@@ -270,7 +302,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-<title>مدير الملفات</title>
+<title>VS Code File Manager</title>
+<!-- CodeMirror CSS -->
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/codemirror.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/theme/monokai.min.css">
+
 <style>
   :root{
     --bg:#0f1117; --panel:#171a23; --panel2:#1e2230; --border:#2a2f3d;
@@ -279,70 +315,86 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   *{box-sizing:border-box;}
   body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;}
+  
   header{position:sticky;top:0;z-index:10;background:var(--panel);border-bottom:1px solid var(--border);
     padding:10px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
   header h1{font-size:16px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .path-bar{width:100%;overflow-x:auto;white-space:nowrap;padding:6px 2px;font-size:13px;color:var(--muted);}
+  
+  .path-bar{width:100%;overflow-x:auto;white-space:nowrap;padding:6px 2px;font-size:13px;color:var(--muted);direction:ltr;text-align:right;}
   .path-bar span{cursor:pointer;color:var(--accent);}
   .path-bar span:hover{text-decoration:underline;}
+  
   .toolbar{display:flex;gap:6px;overflow-x:auto;padding:8px 10px;background:var(--panel);border-bottom:1px solid var(--border);}
   .btn{background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;
-    padding:8px 10px;font-size:13px;white-space:nowrap;display:flex;align-items:center;gap:5px;}
+    padding:8px 10px;font-size:13px;white-space:nowrap;display:flex;align-items:center;gap:5px;cursor:pointer;}
   .btn:active{background:var(--accent);}
   .btn.danger{color:var(--danger);}
   .btn.primary{background:var(--accent);border-color:var(--accent);}
+  .btn.success{background:var(--accent2);border-color:var(--accent2);color:#000;}
+  
   ul#listing{list-style:none;margin:0;padding:8px;}
-  .item{display:flex;align-items:center;gap:10px;padding:12px 8px;border-bottom:1px solid var(--border);}
+  .item{display:flex;align-items:center;gap:10px;padding:12px 8px;border-bottom:1px solid var(--border);cursor:pointer;}
+  .item:hover{background:var(--panel2);}
   .item .icon{font-size:22px;width:28px;text-align:center;}
-  .item .info{flex:1;min-width:0;}
+  .item .info{flex:1;min-width:0;direction:ltr;text-align:left;}
   .item .name{font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-  .item .meta{font-size:11px;color:var(--muted);}
+  .item .meta{font-size:11px;color:var(--muted);text-align:right;}
   .item input[type=checkbox]{width:20px;height:20px;}
   .item .actions{font-size:20px;color:var(--muted);padding:4px 6px;}
-  #dropzone{border:2px dashed var(--border);border-radius:10px;margin:10px;padding:16px;text-align:center;
-    color:var(--muted);font-size:13px;}
+  
   .fab{position:fixed;bottom:18px;left:18px;background:var(--accent);color:#fff;border-radius:50%;
     width:56px;height:56px;font-size:28px;display:flex;align-items:center;justify-content:center;
-    box-shadow:0 4px 14px rgba(0,0,0,.4);border:none;z-index:20;}
+    box-shadow:0 4px 14px rgba(0,0,0,.4);border:none;z-index:20;cursor:pointer;}
+    
   .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center;z-index:50;}
   .modal-bg.show{display:flex;}
-  .modal{background:var(--panel);border-radius:14px 14px 0 0;width:100%;max-width:600px;max-height:92vh;
+  .modal{background:var(--panel);border-radius:14px 14px 0 0;width:100%;max-width:800px;max-height:95vh;
     display:flex;flex-direction:column;overflow:hidden;}
-  .modal.center{border-radius:14px;margin:auto;max-height:70vh;}
+  .modal.center{border-radius:14px;margin:auto;max-height:70vh;align-items:stretch;}
+  
   .modal-head{padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;}
-  .modal-head b{flex:1;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-  .modal-body{padding:12px 14px;overflow:auto;flex:1;}
+  .modal-head b{flex:1;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left;}
+  .modal-body{display:flex;flex-direction:column;overflow:hidden;flex:1;}
+  
   .modal input[type=text]{width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);
     background:var(--panel2);color:var(--text);font-size:15px;margin-top:8px;}
-  textarea#editorArea{width:100%;height:60vh;background:#0b0d13;color:#d7ffd9;border:1px solid var(--border);
-    border-radius:8px;padding:10px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;direction:ltr;text-align:left;}
-  .close-x{background:none;border:none;color:var(--muted);font-size:22px;}
+    
+  /* محرر CodeMirror */
+  .CodeMirror { flex: 1; height: 100% !important; font-size: 14px; direction:ltr; text-align:left;}
+  
+  /* الطرفية (الكونسول) */
+  #terminalPanel { height: 150px; background: #000; border-top: 2px solid var(--border); display: none; flex-direction: column; }
+  #terminalHeader { padding: 5px 10px; background: #222; font-size: 12px; color: #aaa; display: flex; justify-content: space-between; }
+  #terminalOutput { flex: 1; overflow-y: auto; padding: 10px; color: #0f0; font-family: ui-monospace, Consolas, monospace; font-size: 13px; direction: ltr; white-space: pre-wrap; word-break: break-all; }
+  
+  .close-x{background:none;border:none;color:var(--muted);font-size:22px;cursor:pointer;}
   .menu-list{list-style:none;margin:0;padding:6px;}
-  .menu-list li{padding:14px 10px;border-bottom:1px solid var(--border);font-size:15px;}
+  .menu-list li{padding:14px 10px;border-bottom:1px solid var(--border);font-size:15px;cursor:pointer;}
   .menu-list li:active{background:var(--panel2);}
   .menu-list li.danger{color:var(--danger);}
+  
   .toast{position:fixed;bottom:90px;left:50%;transform:translateX(-50%);background:#222;color:#fff;
     padding:10px 16px;border-radius:20px;font-size:13px;z-index:100;opacity:0;transition:opacity .3s;}
   .toast.show{opacity:1;}
   .empty{text-align:center;color:var(--muted);padding:40px 10px;font-size:14px;}
+  
   .selbar{display:none;position:fixed;bottom:0;left:0;right:0;background:var(--panel);border-top:1px solid var(--border);
-    padding:10px;display:none;justify-content:space-around;z-index:15;}
+    padding:10px;justify-content:space-around;z-index:15;}
   .selbar.show{display:flex;}
-  progress{width:100%;height:8px;}
 </style>
 </head>
 <body>
 
 <header>
-  <h1>📁 مدير الملفات</h1>
+  <h1>📁 VS Code File Manager</h1>
   <div class="btn" id="refreshBtn">🔄</div>
 </header>
 <div class="toolbar" style="border-top:none;">
   <div class="path-bar" id="pathBar"></div>
 </div>
 <div class="toolbar">
-  <div class="btn" id="upFilesBtn">⬆️ رفع ملفات</div>
-  <div class="btn" id="upFolderBtn">📂 رفع مجلد</div>
+  <div class="btn" id="upFilesBtn">⬆️ ملفات</div>
+  <div class="btn" id="upFolderBtn">📂 مجلد</div>
   <div class="btn" id="newFolderBtn">➕ مجلد</div>
   <div class="btn" id="newFileBtn">📄 ملف جديد</div>
   <div class="btn" id="selectModeBtn">✅ تحديد</div>
@@ -363,23 +415,37 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="btn" id="selCancel">إلغاء</div>
 </div>
 
-<!-- محرر النصوص -->
+<!-- محرر النصوص CodeMirror -->
 <div class="modal-bg" id="editorModal">
-  <div class="modal" style="height:90vh;">
+  <div class="modal" style="height:95vh;">
     <div class="modal-head">
       <button class="close-x" id="editorClose">✕</button>
       <b id="editorTitle">تحرير</b>
-      <button class="btn primary" id="editorSave">حفظ</button>
+      <button class="btn success" id="editorRun" style="display:none;">▶ تشغيل</button>
+      <button class="btn danger" id="editorStop" style="display:none;">⏹ إيقاف</button>
+      <button class="btn primary" id="editorSave">💾 حفظ</button>
     </div>
-    <div class="modal-body"><textarea id="editorArea" spellcheck="false"></textarea></div>
+    <div class="modal-body">
+      <!-- الحاوية الخاصة بـ CodeMirror -->
+      <div id="codeEditorContainer" style="flex:1; display:flex; flex-direction:column;"></div>
+      
+      <!-- الكونسول -->
+      <div id="terminalPanel">
+        <div id="terminalHeader">
+          <span>Terminal Output</span>
+          <span style="cursor:pointer;color:#fff;" id="clearTerminal">🗑 مسح</span>
+        </div>
+        <div id="terminalOutput"></div>
+      </div>
+    </div>
   </div>
 </div>
 
-<!-- نافذة إدخال نص (اسم مجلد/ملف/إعادة تسمية) -->
+<!-- نافذة إدخال نص -->
 <div class="modal-bg" id="promptModal">
-  <div class="modal center">
+  <div class="modal center" style="padding:15px;">
     <div class="modal-head"><b id="promptTitle">إدخال</b></div>
-    <div class="modal-body">
+    <div class="modal-body" style="padding:0;">
       <input type="text" id="promptInput">
       <div style="display:flex;gap:8px;margin-top:14px;">
         <button class="btn" id="promptCancel" style="flex:1;">إلغاء</button>
@@ -389,25 +455,64 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- قائمة إجراءات عنصر -->
+<!-- قائمة الإجراءات -->
 <div class="modal-bg" id="itemMenu">
-  <div class="modal">
-    <div class="modal-head"><b id="itemMenuTitle">إجراءات</b></div>
+  <div class="modal center">
+    <div class="modal-head"><b id="itemMenuTitle" style="direction:ltr; text-align:left;">إجراءات</b></div>
     <ul class="menu-list" id="itemMenuList"></ul>
   </div>
 </div>
 
 <div class="toast" id="toast"></div>
 
+<!-- CodeMirror JS Libraries -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/python/python.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/javascript/javascript.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/xml/xml.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/css/css.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/htmlmixed/htmlmixed.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/shell/shell.min.js"></script>
+
 <script>
 let currentPath = "";
 let selectMode = false;
 let selected = new Set();
 let currentItemForMenu = null;
+let codeEditor = null;
+let consoleInterval = null;
 
 const listingEl = document.getElementById('listing');
 const pathBarEl = document.getElementById('pathBar');
 const emptyMsg = document.getElementById('emptyMsg');
+
+// تهيئة محرر CodeMirror
+function initEditor() {
+  if (codeEditor) return;
+  codeEditor = CodeMirror(document.getElementById('codeEditorContainer'), {
+    value: "",
+    mode: "javascript",
+    theme: "monokai",
+    lineNumbers: true,
+    matchBrackets: true,
+    indentUnit: 4,
+    smartIndent: true,
+    viewportMargin: Infinity
+  });
+}
+
+function getModeByExt(filename) {
+  const ext = filename.split('.').pop().toLowerCase();
+  switch(ext) {
+    case 'py': return 'python';
+    case 'js': case 'json': return 'javascript';
+    case 'html': case 'htm': return 'htmlmixed';
+    case 'css': return 'css';
+    case 'sh': return 'shell';
+    case 'xml': return 'xml';
+    default: return 'javascript';
+  }
+}
 
 function toast(msg){
   const t = document.getElementById('toast');
@@ -436,6 +541,7 @@ function icon(item){
   if(/\.(py)$/.test(n)) return "🐍";
   if(/\.(js|ts|jsx|tsx)$/.test(n)) return "📜";
   if(/\.(html|htm)$/.test(n)) return "🌐";
+  if(/\.(sh|bash)$/.test(n)) return "💻";
   if(/\.(json|yml|yaml|toml)$/.test(n)) return "🧾";
   if(/\.(md)$/.test(n)) return "📝";
   return "📄";
@@ -444,7 +550,7 @@ function icon(item){
 function renderPathBar(){
   pathBarEl.innerHTML = "";
   const root = document.createElement('span');
-  root.textContent = "🏠 الجذر";
+  root.textContent = "الجذر 🏠";
   root.onclick = ()=>loadDir("");
   pathBarEl.appendChild(root);
   if(currentPath){
@@ -521,10 +627,52 @@ document.getElementById('selectModeBtn').onclick = ()=>{
   loadDir(currentPath);
 };
 document.getElementById('selCancel').onclick = ()=>{ selectMode=false; document.getElementById('selectModeBtn').style.background=''; loadDir(currentPath); };
-
 document.getElementById('refreshBtn').onclick = ()=>loadDir(currentPath);
 
-// فتح ملف للتحرير أو التحميل
+// دوال الطرفية (Console)
+function startConsolePolling() {
+  const terminalOut = document.getElementById('terminalOutput');
+  if(consoleInterval) clearInterval(consoleInterval);
+  document.getElementById('editorStop').style.display = 'flex';
+  
+  consoleInterval = setInterval(async ()=>{
+    try {
+      const res = await fetch('/api/console');
+      const data = await res.json();
+      if(data.output) {
+        terminalOut.textContent += data.output;
+        terminalOut.scrollTop = terminalOut.scrollHeight;
+      }
+      if(!data.running) {
+        clearInterval(consoleInterval);
+        document.getElementById('editorStop').style.display = 'none';
+        terminalOut.textContent += "\n[انتهى التنفيذ]";
+        terminalOut.scrollTop = terminalOut.scrollHeight;
+      }
+    }catch(e){}
+  }, 1000);
+}
+
+document.getElementById('editorRun').onclick = async () => {
+  const path = document.getElementById('codeEditorContainer').dataset.path;
+  document.getElementById('terminalPanel').style.display = 'flex';
+  document.getElementById('terminalOutput').textContent = "جارِ التشغيل...\n";
+  try {
+    await api('/api/run', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path})});
+    startConsolePolling();
+  } catch(e) {}
+};
+
+document.getElementById('editorStop').onclick = async () => {
+  await api('/api/stop', {method:'POST'});
+  toast('تم الإيقاف');
+};
+
+document.getElementById('clearTerminal').onclick = () => {
+  document.getElementById('terminalOutput').textContent = "";
+};
+
+// فتح ملف
 async function openFile(relPath){
   const ext = relPath.toLowerCase();
   if(/\.(png|jpg|jpeg|gif|webp|svg|zip|mp4|mp3|mov|pdf)$/.test(ext)){
@@ -534,19 +682,39 @@ async function openFile(relPath){
   try{
     const data = await api('/api/read?path='+encodeURIComponent(relPath));
     document.getElementById('editorTitle').textContent = relPath.split('/').pop();
-    document.getElementById('editorArea').value = data.content;
-    document.getElementById('editorArea').dataset.path = relPath;
+    
+    initEditor();
+    codeEditor.setOption("mode", getModeByExt(relPath));
+    codeEditor.setValue(data.content);
+    document.getElementById('codeEditorContainer').dataset.path = relPath;
+    
+    // إظهار أزرار التشغيل إذا كان مدعوماً
+    if(/\.(py|js|sh)$/.test(ext)) {
+        document.getElementById('editorRun').style.display = 'flex';
+    } else {
+        document.getElementById('editorRun').style.display = 'none';
+        document.getElementById('editorStop').style.display = 'none';
+    }
+    
+    document.getElementById('terminalPanel').style.display = 'none';
+    document.getElementById('terminalOutput').textContent = "";
+    
     document.getElementById('editorModal').classList.add('show');
+    // إنعاش المحرر بعد ظهوره لضمان القياسات الصحيحة
+    setTimeout(()=>codeEditor.refresh(), 100);
   }catch(e){}
 }
-document.getElementById('editorClose').onclick = ()=>document.getElementById('editorModal').classList.remove('show');
+
+document.getElementById('editorClose').onclick = ()=>{
+    document.getElementById('editorModal').classList.remove('show');
+    if(consoleInterval) clearInterval(consoleInterval);
+};
+
 document.getElementById('editorSave').onclick = async ()=>{
-  const path = document.getElementById('editorArea').dataset.path;
-  const content = document.getElementById('editorArea').value;
+  const path = document.getElementById('codeEditorContainer').dataset.path;
+  const content = codeEditor.getValue();
   await api('/api/write', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path, content})});
   toast('تم الحفظ ✅');
-  document.getElementById('editorModal').classList.remove('show');
-  loadDir(currentPath);
 };
 
 // نافذة prompt عامة
@@ -577,8 +745,9 @@ document.getElementById('newFolderBtn').onclick = async ()=>{
     toast('تم إنشاء المجلد'); loadDir(currentPath);
   }catch(e){}
 };
+
 document.getElementById('newFileBtn').onclick = async ()=>{
-  const name = await promptBox('اسم الملف الجديد (مثال: notes.txt)');
+  const name = await promptBox('اسم الملف الجديد (مثال: script.py)');
   if(!name) return;
   try{
     await api('/api/newfile', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:currentPath, name})});
@@ -614,7 +783,7 @@ function openItemMenu(item, relPath){
   const ul = document.getElementById('itemMenuList');
   ul.innerHTML = "";
   const actions = [];
-  if(!item.is_dir) actions.push(['✏️ تحرير/فتح', ()=>openFile(relPath)]);
+  if(!item.is_dir) actions.push(['✏️ تحرير / عرض', ()=>openFile(relPath)]);
   actions.push(['⬇️ تحميل', ()=>window.location='/api/download?path='+encodeURIComponent(relPath)]);
   if(!item.is_dir && item.name.toLowerCase().endsWith('.zip')){
     actions.push(['📦 فك الضغط هنا', async ()=>{
@@ -651,9 +820,16 @@ function openItemMenu(item, relPath){
   });
   document.getElementById('itemMenu').classList.add('show');
 }
-document.getElementById('itemMenu').onclick = (e)=>{ if(e.target.id==='itemMenu') e.target.classList.remove('show'); };
-document.getElementById('editorModal').onclick = (e)=>{ if(e.target.id==='editorModal') e.target.classList.remove('show'); };
-document.getElementById('promptModal').onclick = (e)=>{ if(e.target.id==='promptModal') e.target.classList.remove('show'); };
+
+// إغلاق النوافذ عند النقر خارجها
+window.onclick = (e)=>{
+  if(e.target.id==='itemMenu') e.target.classList.remove('show');
+  if(e.target.id==='promptModal') e.target.classList.remove('show');
+  if(e.target.id==='editorModal') {
+      e.target.classList.remove('show');
+      if(consoleInterval) clearInterval(consoleInterval);
+  }
+};
 
 // أزرار شريط التحديد
 document.getElementById('selDelete').onclick = async ()=>{
@@ -683,7 +859,7 @@ loadDir("");
 
 if __name__ == "__main__":
     print("=" * 50)
-    print("مدير الملفات يعمل الآن")
+    print("VS Code File Manager")
     print("المجلد الجذر:", ROOT_DIR)
     print("افتح Web Preview على المنفذ 8080")
     print("=" * 50)
